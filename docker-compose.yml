@@ -1,0 +1,236 @@
+# ==========================================
+# EXTENSIONS (DRY Configuration)
+# ==========================================
+x-business-service: &business-service
+  deploy:
+    replicas: 2
+  restart: unless-stopped
+  networks:
+    - internal-net
+  depends_on:
+    - observability
+  environment:
+    - SPRING_PROFILES_ACTIVE=prod
+    # Point all business services to BOTH registry nodes
+    - eureka.client.serviceUrl.defaultZone=http://registry-1:8761/eureka/,http://registry-2:8761/eureka/
+services:
+  # ==========================================
+  # 1. TRAEFIK EDGE PROXY
+  # ==========================================
+  traefik:
+    image: traefik:latest
+    restart: unless-stopped
+    command:
+      - "--api.insecure=true"
+      - "--api.dashboard=true"
+      - "--providers.docker=true"
+      - "--providers.docker.exposedByDefault=false"
+      - "--entrypoints.web.address=:80"
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    networks:
+      internal-net:
+      OlympusConnect:
+        aliases:
+          - traefik-chatapp
+
+  # ==========================================
+  # 2. OBSERVABILITY & INFRASTRUCTURE
+  # ==========================================
+  observability:
+    image: grafana/otel-lgtm:latest
+    container_name: chat_observability
+    restart: unless-stopped
+    networks:
+      - internal-net
+    ports:
+      - "3000:3000"
+      - "4317:4317"
+      - "4318:4318"
+
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    networks:
+      - internal-net
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-rootpassword}
+      MYSQL_DATABASE: realtime_chat_app
+
+  redis:
+    image: redis:7-alpine
+    container_name: chat_redis
+    restart: unless-stopped
+    networks:
+      - internal-net
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: chat_kafka
+    restart: unless-stopped
+    networks:
+      - internal-net
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      CLUSTER_ID: "L-p13x_MQE-Zz_c4GgL7gA"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  minio:
+    image: minio/minio:latest
+    container_name: chat_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    networks:
+      - internal-net
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-password123}
+
+  # ==========================================
+  # 3. CORE DISCOVERY & CONFIG
+  # ==========================================
+  registry-1:
+    image: dipanshushukla/realtime-chatapp-service-registery:latest-dev
+    container_name: chat_registry_1
+    restart: unless-stopped
+    networks:
+      - internal-net
+    environment:
+      - SPRING_PROFILES_ACTIVE=prod
+      # --- CLUSTER OVERRIDES ---
+      - EUREKA_INSTANCE_HOSTNAME=registry-1
+      - EUREKA_CLIENT_REGISTER_WITH_EUREKA=true
+      - EUREKA_CLIENT_FETCH_REGISTRY=true
+      - eureka.client.serviceUrl.defaultZone=http://registry-2:8761/eureka/
+      - EUREKA_INSTANCE_PREFER_IP_ADDRESS=true
+      # -------------------------
+      - OTEL_TRACES_URI=http://observability:4318/v1/traces
+      - OTEL_METRICS_URI=http://observability:4318/v1/metrics
+      - OTEL_LOGS_URI=http://observability:4318/v1/logs
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.chat-registry.rule=(Host(`chatapp-be-registry.dipanshushukla.com`) || Host(`chatapp-be-registry.ritwikrajsingh.com`))"
+      - "traefik.http.services.chat-registry.loadbalancer.server.port=8761"
+
+  registry-2:
+    image: dipanshushukla/realtime-chatapp-service-registery:latest-dev
+    container_name: chat_registry_2
+    restart: unless-stopped
+    networks:
+      - internal-net
+    environment:
+      - SPRING_PROFILES_ACTIVE=prod
+      # --- CLUSTER OVERRIDES ---
+      - EUREKA_INSTANCE_HOSTNAME=registry-2
+      - EUREKA_CLIENT_REGISTER_WITH_EUREKA=true
+      - EUREKA_CLIENT_FETCH_REGISTRY=true
+      - eureka.client.serviceUrl.defaultZone=http://registry-1:8761/eureka/
+      - EUREKA_INSTANCE_PREFER_IP_ADDRESS=true
+      # -------------------------
+      - OTEL_TRACES_URI=http://observability:4318/v1/traces
+      - OTEL_METRICS_URI=http://observability:4318/v1/metrics
+      - OTEL_LOGS_URI=http://observability:4318/v1/logs
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.chat-registry.rule=(Host(`chatapp-be-registry.dipanshushukla.com`) || Host(`chatapp-be-registry.ritwikrajsingh.com`))"
+      - "traefik.http.services.chat-registry.loadbalancer.server.port=8761"
+
+  config-service:
+    image: dipanshushukla/realtime-chatapp-config-service:latest-dev
+    deploy:
+      replicas: 2
+    restart: unless-stopped
+    networks:
+      - internal-net
+    depends_on:
+      - registry-1
+      - registry-2
+    environment:
+      - SPRING_PROFILES_ACTIVE=prod
+      # Point to both registries
+      - eureka.client.serviceUrl.defaultZone=http://registry-1:8761/eureka/,http://registry-2:8761/eureka/
+      - OTEL_TRACES_URI=http://observability:4318/v1/traces
+      - OTEL_METRICS_URI=http://observability:4318/v1/metrics
+      - OTEL_LOGS_URI=http://observability:4318/v1/logs
+
+      # Make sure these match your Spring Boot property names
+      - GIT_URI=${CONFIG_GIT_URI}
+      - GIT_USERNAME=${CONFIG_GIT_USERNAME}
+      - GIT_PASSWORD=${CONFIG_GIT_PAT}
+
+  # ==========================================
+  # 4. BUSINESS SERVICES
+  # ==========================================
+  gateway-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-gateway-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - config-service
+      - auth-service
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.chat-gateway.rule=(Host(`chatapp-be.dipanshushukla.com`) || Host(`chatapp-be.ritwikrajsingh.com`))"
+      - "traefik.http.services.chat-gateway.loadbalancer.server.port=5421"
+
+  auth-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-auth-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - config-service
+      - mysql
+      - redis
+
+  user-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-user-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - config-service
+      - mysql
+
+  persistence-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-persistence-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - config-service
+      - mysql
+      - kafka
+
+  message-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-message-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - auth-service
+      - config-service
+      - kafka
+      - redis
+
+  storage-service:
+    <<: *business-service
+    image: dipanshushukla/realtime-chatapp-storage-service:latest-dev
+    depends_on:
+      - registry-1
+      - registry-2
+      - config-service
+      - minio
+
+networks:
+  internal-net:
+    driver: bridge
+  OlympusConnect:
+    external: true
